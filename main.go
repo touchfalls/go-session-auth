@@ -1,7 +1,9 @@
 package main
 
 import (
+	"database/sql"
 	"fmt"
+	"log"
 	"net/http"
 	"time"
 )
@@ -12,10 +14,12 @@ type Login struct {
 	CSRFToken      string
 }
 
-// Key is the username
-var users = map[string]Login{}
 
 func main() {
+	if err := initDB(); err != nil {
+		log.Fatal("не смог открыть базу: ", err)
+	}
+	defer db.Close()
 	http.HandleFunc("/register", register)
 	http.HandleFunc("/login", login)
 	http.HandleFunc("/logout", logout)
@@ -38,16 +42,24 @@ func register(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid username/password", err)
 		return
 	}
-
-	if _, ok := users[username]; ok {
-		err := http.StatusConflict
-		http.Error(w, "user already exists", err)
+	_, err := getUser(username)
+	if err == nil {
+		http.Error(w, "user already exists", http.StatusConflict)
+		return
+	}
+	if err != sql.ErrNoRows {
+		http.Error(w, "db error", http.StatusInternalServerError)
 		return
 	}
 
 	hashedPassword, _ := hashPassword(password)
-	users[username] = Login{
-		HashedPassword: hashedPassword,
+	_, err = db.Exec(
+		`INSERT INTO users (username, hashed_password) VALUES (?, ?)`,
+		username, hashedPassword,
+	)
+	if err != nil {
+		http.Error(w, "db error", http.StatusInternalServerError)
+		return
 	}
 
 	fmt.Fprintln(w, "user registered successfully!")
@@ -62,10 +74,9 @@ func login(w http.ResponseWriter, r *http.Request) {
 
 	username := r.FormValue("username")
 	password := r.FormValue("password")
-	user, ok := users[username]
-	if !ok || !checkPasswordHash(password, user.HashedPassword) {
-		err := http.StatusUnauthorized
-		http.Error(w, "invalid username or password", err)
+	user, err := getUser(username)
+	if err != nil || !checkPasswordHash(password, user.HashedPassword) {
+		http.Error(w, "invalid username or password", http.StatusUnauthorized)
 		return
 	}
 
@@ -87,10 +98,10 @@ func login(w http.ResponseWriter, r *http.Request) {
 		HttpOnly: false, // needs to be accessible to the client-side
 	})
 
-	// store tokens in the database
-	user.SessionToken = sessionToken
-	user.CSRFToken = csrfToken
-	users[username] = user
+	_, err = db.Exec(
+		`UPDATE users SET session_token = ?, csrf_token = ? WHERE username = ?`,
+		sessionToken, csrfToken, username,
+	)
 
 	fmt.Fprintln(w, "login successful!")
 
@@ -111,7 +122,7 @@ func protected(w http.ResponseWriter, r *http.Request) {
 	fmt.Fprintf(w, "CSRF validation successful! Welcome %s", username)
 
 }
-func logout(w http.ResponseWriter, r *http.Request) {
+func logout(w http.ResponseWriter, r *http.Request){
 	if err := Authorize(r); err != nil {
 		er := http.StatusUnauthorized
 		http.Error(w, "Unauthorized", er)
@@ -134,9 +145,14 @@ func logout(w http.ResponseWriter, r *http.Request) {
 	// clear the token from the database
 
 	username := r.FormValue("username")
-	user, _ := users[username]
-	user.SessionToken = ""
-	user.CSRFToken = ""
-	users[username] = user
+	_, err := db.Exec(
+		`UPDATE users SET session_token = '', csrf_token = '' WHERE username = ?`,
+		username,
+	)
+	if err != nil {
+		log.Printf("logout: не удалось очистить токены: %v", err)
+		http.Error(w, "db error", http.StatusInternalServerError)
+		return
+	}
 	fmt.Fprintln(w, "Logged out successfully!")
 }

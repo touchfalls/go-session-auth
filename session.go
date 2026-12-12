@@ -10,8 +10,8 @@ var AuthError = errors.New("Unauthorized")
 
 func Authorize(r *http.Request) error {
 	username := r.FormValue("username")
-	user, ok := users[username]
-	if !ok {
+	user, err := getUser(username)
+	if err != nil {
 		log.Printf("auth: нет пользователя %q", username)
 		return AuthError
 	}
